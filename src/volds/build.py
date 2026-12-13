@@ -129,6 +129,10 @@ def merge_external(panel: pd.DataFrame, ext: pd.DataFrame, strict: bool) -> pd.D
     """
     ext = ext.sort_index().rename_axis("date").reset_index()
     panel = panel.sort_values("date")
+    # O pandas 3 guarda datas com resoluções diferentes (ms, us, ns) conforme a
+    # fonte, e o merge_asof exige a mesma. Padronizamos em nanossegundos.
+    ext["date"] = ext["date"].astype("datetime64[ns]")
+    panel["date"] = panel["date"].astype("datetime64[ns]")
     merged = pd.merge_asof(panel, ext, on="date", direction="backward",
                            allow_exact_matches=not strict)
     return merged
