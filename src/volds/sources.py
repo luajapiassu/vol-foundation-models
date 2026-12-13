@@ -94,6 +94,34 @@ def yahoo_intraday(ticker: str, interval: str = "5m", period: str = "60d") -> pd
 
 
 # ---------------------------------------------------------------------------
+# Oxford-Man Realized Library (RV pronta, 2000 até meados de 2022)
+# ---------------------------------------------------------------------------
+def oxford_man(cfg: Config) -> pd.DataFrame:
+    """Lê o CSV da Oxford-Man e devolve date, om_symbol e as medidas de RV.
+
+    O arquivo original tem uma linha por (dia, índice), com a data como
+    texto com fuso (ex.: '2000-01-03 00:00:00+01:00'). Usamos só a parte
+    da data, que já é a data local do pregão.
+    """
+    path = Path(cfg.oxford_man_csv)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Não achei {path}. A Oxford-Man saiu do ar em 2022; baixe uma "
+            "cópia do arquivo 'oxfordmanrealizedvolatilityindices.csv' (veja o "
+            "README) e coloque em data/raw/."
+        )
+    om = pd.read_csv(path)
+    first = om.columns[0]
+    om = om.rename(columns={first: "datetime", "Symbol": "om_symbol"})
+    om["date"] = pd.to_datetime(om["datetime"].astype(str).str[:10])
+    keep = ["date", "om_symbol", "rv5", "rv5_ss", "rv10", "bv", "medrv",
+            "rk_parzen", "open_to_close", "nobs", "close_price"]
+    keep = [c for c in keep if c in om.columns]
+    om = om[keep]
+    return om[om["om_symbol"].isin(cfg.indices.values())].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
 # BCB / SGS (Selic, câmbio)
 # ---------------------------------------------------------------------------
 def sgs(code: int, start: str, end: str | None = None, refresh: bool = False) -> pd.Series:
