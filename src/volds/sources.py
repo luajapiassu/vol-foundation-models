@@ -27,6 +27,7 @@ def _cache(name: str) -> Path:
 
 
 def _get(url: str, retries: int = 3, timeout: int = 60) -> requests.Response:
+    """GET com retentativas e espera crescente (2 s, 4 s, 6 s...)."""
     last = None
     for i in range(retries):
         try:
@@ -137,7 +138,8 @@ def sgs(code: int, start: str, end: str | None = None, refresh: bool = False) ->
         de = min(d0 + pd.DateOffset(years=10) - pd.Timedelta(days=1), d1)
         url = (f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{code}/dados?formato=json"
                f"&dataInicial={d0:%d/%m/%Y}&dataFinal={de:%d/%m/%Y}")
-        js = _get(url).json()
+        # A API do BCB oscila bastante (erros 502/503 frequentes): insistimos mais.
+        js = _get(url, retries=10).json()
         if js:
             parts.append(pd.DataFrame(js))
         d0 = de + pd.Timedelta(days=1)
