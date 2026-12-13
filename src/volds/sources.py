@@ -169,3 +169,155 @@ def ibov_vix(cfg: Config) -> pd.Series | None:
     df.columns = [c.lower().strip() for c in df.columns]
     df["date"] = pd.to_datetime(df["date"], dayfirst=False)
     return df.set_index("date")["close"].sort_index().rename("ibov_vix")
+
+
+# ---------------------------------------------------------------------------
+# CVM: informe diário de fundos (cotas)
+# ---------------------------------------------------------------------------
+CVM_BASE = "https://dados.cvm.gov.br/dados/FI/DOC/INF_DIARIO/DADOS"
+
+
+def _cvm_month_zip(year: int, month: int, refresh: bool = False) -> bytes | None:
+    path = _cache(f"cvm_inf_diario_{year}{month:02d}.zip")
+    if path.exists() and not refresh:
+        return path.read_bytes()
+    try:
+        content = _get(f"{CVM_BASE}/inf_diario_fi_{year}{month:02d}.zip", timeout=180).content
+    except requests.HTTPError:
+        return None
+    path.write_bytes(content)
+    return content
+
+
+def _cvm_year_hist_zip(year: int, refresh: bool = False) -> bytes | None:
+    path = _cache(f"cvm_inf_diario_hist_{year}.zip")
+    if path.exists() and not refresh:
+        return path.read_bytes()
+    try:
+        content = _get(f"{CVM_BASE}/HIST/inf_diario_fi_{year}.zip", timeout=300).content
+    except requests.HTTPError:
+        return None
+    path.write_bytes(content)
+    return content
+
+
+def _read_cvm_zip(content: bytes, cnpjs: set[str] | None) -> pd.DataFrame:
+    frames = []
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        for name in z.namelist():
+            if not name.lower().endswith(".csv"):
+                continue
+            with z.open(name) as f:
+                df = pd.read_csv(f, sep=";", encoding="latin-1", dtype=str)
+            # Depois da Resolução CVM 175 (out/2023) as colunas mudaram de nome.
+            df = df.rename(columns={
+                "CNPJ_FUNDO_CLASSE": "CNPJ_FUNDO",
+                "TP_FUNDO_CLASSE": "TP_FUNDO",
+            })
+            if "ID_SUBCLASSE" in df.columns:
+                # Fica só com a classe (linhas sem subclasse) para não duplicar cotas.
+                sub = df["ID_SUBCLASSE"].fillna("")
+                df = df[sub == ""]
+            if cnpjs is not None:
+                df = df[df["CNPJ_FUNDO"].isin(cnpjs)]
+            frames.append(df[["CNPJ_FUNDO", "DT_COMPTC", "VL_QUOTA",
+                              "VL_PATRIM_LIQ", "NR_COTST"]])
+    if not frames:
+        return pd.DataFrame(columns=["CNPJ_FUNDO", "DT_COMPTC", "VL_QUOTA",
+                                     "VL_PATRIM_LIQ", "NR_COTST"])
+    return pd.concat(frames, ignore_index=True)
+
+
+def _months(start: str, end: str | None):
+    p0 = pd.Period(pd.Timestamp(start), "M")
+    p1 = pd.Period(pd.Timestamp(end) if end else pd.Timestamp(date.today()), "M")
+    p = p0
+    while p <= p1:
+        yield p.year, p.month
+        p += 1
+
+
+def cvm_fund_quotas(cfg: Config, refresh: bool = False) -> pd.DataFrame:
+    """Cotas diárias dos fundos escolhidos: date, cnpj, quota, pl, cotistas.
+
+    Se cfg.fund_cnpjs estiver vazio, escolhe os maiores fundos por patrimônio
+    no último mês disponível (com pelo menos cfg.min_fund_cotistas cotistas)
+    e depois mantém só os que têm histórico desde cfg.funds_start.
+    """
+    out_path = _cache("cvm_fund_quotas_selected.parquet")
+    if out_path.exists() and not refresh and not cfg.fund_cnpjs:
+        return pd.read_parquet(out_path)
+
+    months = list(_months(cfg.funds_start, cfg.end))
+
+    # 1) Universo de candidatos.
+    if cfg.fund_cnpjs:
+        cnpjs = set(cfg.fund_cnpjs)
+    else:
+        latest = None
+        for y, m in reversed(months):
+            content = _cvm_month_zip(y, m, refresh)
+            if content:
+                latest = _read_cvm_zip(content, None)
+                break
+        if latest is None:
+            raise RuntimeError("Não consegui baixar nenhum mês do informe diário da CVM.")
+        latest["VL_PATRIM_LIQ"] = pd.to_numeric(latest["VL_PATRIM_LIQ"], errors="coerce")
+        latest["NR_COTST"] = pd.to_numeric(latest["NR_COTST"], errors="coerce")
+        last_day = latest.sort_values("DT_COMPTC").groupby("CNPJ_FUNDO").tail(1)
+        last_day = last_day[last_day["NR_COTST"] >= cfg.min_fund_cotistas]
+        cnpjs = set(last_day.nlargest(cfg.n_funds * 20, "VL_PATRIM_LIQ")["CNPJ_FUNDO"])
+
+    # 2) Histórico dos candidatos, mês a mês (ou ano a ano no HIST).
+    frames = []
+    hist_years_done: set[int] = set()
+    for y, m in months:
+        content = _cvm_month_zip(y, m, refresh)
+        if content is None and y not in hist_years_done:
+            hist = _cvm_year_hist_zip(y, refresh)
+            hist_years_done.add(y)
+            if hist is not None:
+                frames.append(_read_cvm_zip(hist, cnpjs))
+            continue
+        if content is not None:
+            frames.append(_read_cvm_zip(content, cnpjs))
+    df = pd.concat(frames, ignore_index=True)
+    df = df.rename(columns={"CNPJ_FUNDO": "cnpj", "DT_COMPTC": "date", "VL_QUOTA": "quota",
+                            "VL_PATRIM_LIQ": "pl", "NR_COTST": "cotistas"})
+    df["date"] = pd.to_datetime(df["date"])
+    for c in ["quota", "pl", "cotistas"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.drop_duplicates(["cnpj", "date"], keep="last").sort_values(["cnpj", "date"])
+    df = df[df["date"] >= pd.Timestamp(cfg.funds_start)]
+
+    # 3) Fica com quem tem histórico completo e escolhe os maiores.
+    if not cfg.fund_cnpjs:
+        first = df.groupby("cnpj")["date"].min()
+        ok = first[first <= pd.Timestamp(cfg.funds_start) + pd.Timedelta(days=10)].index
+        r = np.log(df["quota"]).groupby(df["cnpj"]).diff()
+        vol = r[r.abs() < 0.25].groupby(df["cnpj"]).std() * np.sqrt(252)
+        ok = ok.intersection(vol[vol >= cfg.min_fund_vol_ann].index)
+        last_pl = df[df["cnpj"].isin(ok)].groupby("cnpj")["pl"].last()
+        chosen = last_pl.nlargest(cfg.n_funds).index
+        df = df[df["cnpj"].isin(chosen)]
+        df.to_parquet(out_path, index=False)
+    return df.reset_index(drop=True)
+
+
+def cvm_fund_names(refresh: bool = False) -> pd.DataFrame:
+    """Nome e classe dos fundos (cadastro da CVM). Melhor esforço: se falhar,
+    devolve vazio e o dataset fica só com o CNPJ."""
+    path = _cache("cvm_cad_fi.parquet")
+    if path.exists() and not refresh:
+        return pd.read_parquet(path)
+    try:
+        r = _get("https://dados.cvm.gov.br/dados/FI/CAD/DADOS/cad_fi.csv", timeout=180)
+        cad = pd.read_csv(io.BytesIO(r.content), sep=";", encoding="latin-1", dtype=str)
+        cad = cad.rename(columns={"CNPJ_FUNDO": "cnpj", "DENOM_SOCIAL": "fund_name",
+                                  "CLASSE": "fund_class"})
+        cad = cad[["cnpj", "fund_name", "fund_class"]].drop_duplicates("cnpj", keep="last")
+        cad.to_parquet(path, index=False)
+        return cad
+    except Exception as e:  # noqa: BLE001
+        print(f"[aviso] cadastro da CVM indisponível: {e}")
+        return pd.DataFrame(columns=["cnpj", "fund_name", "fund_class"])
