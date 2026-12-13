@@ -95,7 +95,7 @@ def yahoo_intraday(ticker: str, interval: str = "5m", period: str = "60d") -> pd
 
 
 # ---------------------------------------------------------------------------
-# Oxford-Man Realized Library (RV pronta, 2000 até meados de 2022)
+# Oxford-Man Realized Library (RV pronta; a cópia usada vai de 2000 a abril de 2021)
 # ---------------------------------------------------------------------------
 def oxford_man(cfg: Config) -> pd.DataFrame:
     """Lê o CSV da Oxford-Man e devolve date, om_symbol e as medidas de RV.

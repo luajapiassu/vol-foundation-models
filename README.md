@@ -24,16 +24,16 @@ Saída em `data/processed/`: `vol_dataset.parquet`, `vol_dataset.csv.gz` e `buil
 | Fonte | Uso |
 |---|---|
 | Yahoo Finance (`yfinance`) | OHLC diário: Ibovespa, S&P 500, ações da B3, VIX |
-| Oxford-Man Realized Library | RV de 5 min pronta (`rv5`) de .BVSP e .SPX, 2000 até meados de 2022 |
+| Oxford-Man Realized Library | RV de 5 min pronta (`rv5`) de .BVSP e .SPX, 2000 até 13/04/2021 (cópia usada; veja abaixo) |
 | BCB/SGS | Selic diária (11), meta Selic (432), dólar PTAX (1) |
 | CVM, dados abertos | Cotas diárias de fundos (informe diário) |
 | S&P/B3 Ibovespa VIX | Opcional: salve `data/raw/sp_b3_ibovespa_vix.csv` com colunas `date, close` |
 
-**Oxford-Man:** o site oficial saiu do ar em 2022. Procure uma cópia de `oxfordmanrealizedvolatilityindices.csv` (Kaggle, GitHub, ou arquivos de replicação de artigos, como no [ZBW Journal Data Archive](https://journaldata.zbw.eu/)) e salve em `data/raw/`.
+**Oxford-Man:** o site oficial saiu do ar em 2022 e a cópia do Internet Archive não está acessível. Usamos a cópia de `oxfordmanrealizedvolatilityindices.csv` publicada em [morelhugo/Volatility-is-rough](https://github.com/morelhugo/Volatility-is-rough) (pasta `Data & Notebook`, zip), que vai de 03/01/2000 a 13/04/2021. Ela foi conferida contra uma segunda cópia independente ([LuukOudshoorn25/HighFrequencyTrading](https://github.com/LuukOudshoorn25/HighFrequencyTrading), até 21/01/2021): a `rv5` de .BVSP e .SPX é idêntica em todos os dias em comum. Descompacte e salve em `data/raw/`.
 
 ## Decisões importantes
 
-- **Alvo dos índices:** RV Oxford-Man enquanto existe. Depois de meados de 2022, **Garman-Klass calibrado** (`ln RV = a + b ln GK`, com correção de viés). Não há fonte intradiária gratuita com histórico desde 2022 (Yahoo guarda ~60 dias de 5 min; o histórico intradiário da B3 é pago). A coluna `target_source` diz de onde veio cada valor, e `build_report.json` traz a qualidade da calibração dentro e fora da amostra.
+- **Alvo dos índices:** RV Oxford-Man enquanto existe. Depois do fim da cópia da Oxford-Man (13/04/2021), **Garman-Klass calibrado** (`ln RV = a + b ln GK`, com correção de viés). Não há fonte intradiária gratuita com histórico desde então (Yahoo guarda ~60 dias de 5 min; o histórico intradiário da B3 é pago). A coluna `target_source` diz de onde veio cada valor, e `build_report.json` traz a qualidade da calibração dentro e fora da amostra.
 - **Alvo das ações:** Garman-Klass cru (`target_source = gk`). A Oxford-Man não tem ações.
 - **Alvo dos fundos:** retorno diário ao quadrado (`ret_sq_daily`). Fundos só têm cota de fechamento.
 - **Sem vazamento:** features da linha *t* usam só dados até o fechamento de *t*. O VIX entra defasado em 1 pregão. Labels são médias de *t+1* a *t+h*. `tests/test_features.py` verifica isso.
