@@ -1,0 +1,143 @@
+"""Download e leitura das fontes de dados brutos.
+
+Cada função grava um cache em data/raw/ e, se o cache já existir, lê dele
+(passe refresh=True para baixar de novo). Assim o notebook roda rápido na
+segunda vez e o resultado fica reprodutível.
+"""
+from __future__ import annotations
+
+import io
+import time
+import zipfile
+from datetime import date, datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+from .config import DATA_RAW, Config
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (vol-foundation-models research script)"}
+
+
+def _cache(name: str) -> Path:
+    DATA_RAW.mkdir(parents=True, exist_ok=True)
+    return DATA_RAW / name
+
+
+def _get(url: str, retries: int = 3, timeout: int = 60) -> requests.Response:
+    last = None
+    for i in range(retries):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=timeout)
+            r.raise_for_status()
+            return r
+        except requests.HTTPError as e:  # 404 não adianta repetir
+            if e.response is not None and e.response.status_code == 404:
+                raise
+            last = e
+        except requests.RequestException as e:
+            last = e
+        time.sleep(2 * (i + 1))
+    raise last  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Yahoo Finance (OHLC diário, VIX, intradiário recente)
+# ---------------------------------------------------------------------------
+def yahoo_ohlc(tickers: list[str], start: str, end: str | None = None,
+               refresh: bool = False) -> pd.DataFrame:
+    """OHLC diário em formato longo: date, ticker, open, high, low, close, volume.
+
+    Usa auto_adjust=True: preços ajustados por proventos e desdobramentos,
+    para que os retornos não tenham saltos falsos em dia de dividendo.
+    """
+    import yfinance as yf
+
+    frames = []
+    for t in tickers:
+        path = _cache(f"yahoo_{t.replace('^', 'IDX_').replace('=', '_')}.parquet")
+        if path.exists() and not refresh:
+            frames.append(pd.read_parquet(path))
+            continue
+        raw = yf.download(t, start=start, end=end, auto_adjust=True,
+                          progress=False, threads=False)
+        if raw.empty:
+            print(f"[aviso] Yahoo não retornou dados para {t}")
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        df = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
+        df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+        df = df.rename_axis("date").reset_index()
+        df.insert(1, "ticker", t)
+        df.to_parquet(path, index=False)
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def yahoo_intraday(ticker: str, interval: str = "5m", period: str = "60d") -> pd.Series:
+    """Fechamentos intradiários recentes (o Yahoo só guarda ~60 dias de 5 min
+    e ~730 dias de 1 h). Serve para checar o proxy OHLC depois de 2022."""
+    import yfinance as yf
+
+    raw = yf.download(ticker, interval=interval, period=period,
+                      auto_adjust=True, progress=False, threads=False)
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    s = raw["Close"].dropna()
+    if s.index.tz is not None:
+        tz = "America/Sao_Paulo" if ticker.endswith(".SA") or ticker == "^BVSP" else "America/New_York"
+        s.index = s.index.tz_convert(tz).tz_localize(None)
+    return s
+
+
+# ---------------------------------------------------------------------------
+# BCB / SGS (Selic, câmbio)
+# ---------------------------------------------------------------------------
+def sgs(code: int, start: str, end: str | None = None, refresh: bool = False) -> pd.Series:
+    """Baixa uma série do SGS. A API limita cada consulta a 10 anos, então
+    quebramos o período em blocos."""
+    path = _cache(f"sgs_{code}.parquet")
+    if path.exists() and not refresh:
+        return pd.read_parquet(path)["value"]
+    d0 = pd.Timestamp(start)
+    d1 = pd.Timestamp(end) if end else pd.Timestamp(date.today())
+    parts = []
+    while d0 <= d1:
+        de = min(d0 + pd.DateOffset(years=10) - pd.Timedelta(days=1), d1)
+        url = (f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{code}/dados?formato=json"
+               f"&dataInicial={d0:%d/%m/%Y}&dataFinal={de:%d/%m/%Y}")
+        js = _get(url).json()
+        if js:
+            parts.append(pd.DataFrame(js))
+        d0 = de + pd.Timedelta(days=1)
+    df = pd.concat(parts, ignore_index=True)
+    df["date"] = pd.to_datetime(df["data"], format="%d/%m/%Y")
+    df["value"] = pd.to_numeric(df["valor"], errors="coerce")
+    s = df.drop_duplicates("date").set_index("date")["value"].sort_index()
+    s.to_frame().to_parquet(path)
+    return s
+
+
+def macro_sgs(cfg: Config, refresh: bool = False) -> pd.DataFrame:
+    cols = {name: sgs(code, cfg.start, cfg.end, refresh) for code, name in cfg.sgs_series.items()}
+    return pd.DataFrame(cols).sort_index()
+
+
+# ---------------------------------------------------------------------------
+# S&P/B3 Ibovespa VIX (opcional)
+# ---------------------------------------------------------------------------
+def ibov_vix(cfg: Config) -> pd.Series | None:
+    """O S&P/B3 Ibovespa VIX não tem API aberta estável. Se você baixar o
+    histórico (site da S&P DJI ou da B3) e salvar como CSV com colunas
+    `date, close` em data/raw/, ele entra como feature. Sem o arquivo,
+    devolve None e o pipeline segue sem ele."""
+    path = Path(cfg.ibov_vix_csv)
+    if not path.exists():
+        return None
+    df = pd.read_csv(path)
+    df.columns = [c.lower().strip() for c in df.columns]
+    df["date"] = pd.to_datetime(df["date"], dayfirst=False)
+    return df.set_index("date")["close"].sort_index().rename("ibov_vix")
